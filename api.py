@@ -4,9 +4,13 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
+
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
+
 from extract_llm import (
     AVAILABLE_SCHEMA_TYPES,
     DEFAULT_OLLAMA_BASE_URL,
@@ -14,13 +18,20 @@ from extract_llm import (
     check_ollama_health,
     extract_with_llm,
     list_ollama_models,
+    normalize_schema_type as normalize_llm_schema_type,
 )
-from extract_rule import extract_without_llm
+from extract_rule import (
+    extract_without_llm,
+    normalize_schema_type as normalize_rule_schema_type,
+)
 from pipeline import (
     AVAILABLE_DET_MODELS,
     AVAILABLE_VIET_WEIGHTS,
     VietOCRPipeline,
 )
+
+BASE_DIR = Path(__file__).resolve().parent
+TEMPLATE_INDEX = BASE_DIR / "templates" / "index.html"
 
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 ALLOWED_EXTENSIONS = ALLOWED_IMAGE_EXTENSIONS | {".pdf"}
@@ -80,7 +91,7 @@ class ExtractRequest(BaseModel):
     ocr_id: str | None = None
     ocr_text: str | None = None
     lines: list[dict] | None = None
-    schema_type: str = "auto"
+    schema_type: str = "cccd"
     llm_model: str | None = None
 
 
@@ -102,862 +113,27 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Vietnamese OCR + Split Extractors API",
-    version="3.1.0",
+    version="3.2.0",
     lifespan=lifespan,
 )
 
-
-HTML_PAGE = """<!DOCTYPE html>
-<html lang="vi">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Vietnamese OCR + Split Extractors</title>
-  <style>
-    :root {
-      --bg: #0f172a;
-      --panel: #1e293b;
-      --panel-2: #0b1220;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --accent-hover: #0284c7;
-      --border: #334155;
-      --ok: #22c55e;
-      --err: #ef4444;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-    }
-    header {
-      padding: 16px 24px;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 12px;
-      background: var(--panel);
-    }
-    header h1 {
-      margin: 0;
-      font-size: 18px;
-      font-weight: 600;
-    }
-    .meta {
-      font-size: 12px;
-      color: var(--muted);
-    }
-    .container {
-      max-width: 1340px;
-      margin: 24px auto;
-      padding: 0 24px;
-      display: grid;
-      grid-template-columns: 1fr 1.2fr;
-      gap: 20px;
-    }
-    @media (max-width: 960px) {
-      .container { grid-template-columns: 1fr; }
-    }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 18px;
-    }
-    .card h2 {
-      margin: 0 0 12px;
-      font-size: 15px;
-      color: var(--accent);
-    }
-    .step-box {
-      background: var(--panel-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 14px;
-      margin-bottom: 14px;
-    }
-    .step-title {
-      font-size: 13px;
-      font-weight: 700;
-      color: #e2e8f0;
-      margin-bottom: 10px;
-    }
-    .dropzone {
-      border: 2px dashed var(--border);
-      border-radius: 10px;
-      padding: 16px;
-      text-align: center;
-      cursor: pointer;
-      transition: border-color 0.15s, background 0.15s;
-      background: var(--bg);
-    }
-    .dropzone.dragover {
-      border-color: var(--accent);
-      background: rgba(56, 189, 248, 0.08);
-    }
-    .dropzone p { margin: 4px 0; color: var(--muted); font-size: 13px; }
-    .params-row {
-      margin-top: 10px;
-      display: flex;
-      gap: 12px;
-      flex-wrap: wrap;
-      align-items: center;
-      font-size: 13px;
-      color: var(--muted);
-    }
-    .params-row label {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .params-row input[type="number"], select {
-      background: var(--bg);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 6px 10px;
-      font-size: 13px;
-    }
-    .params-row input[type="number"] {
-      width: 82px;
-    }
-    .actions {
-      margin-top: 12px;
-      display: flex;
-      gap: 10px;
-      align-items: center;
-      flex-wrap: wrap;
-    }
-    button {
-      background: var(--accent);
-      color: #082f49;
-      border: none;
-      border-radius: 8px;
-      padding: 9px 15px;
-      font-weight: 600;
-      cursor: pointer;
-      font-size: 13px;
-    }
-    button:hover:not(:disabled) { background: var(--accent-hover); color: #fff; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    button.secondary {
-      background: transparent;
-      color: var(--text);
-      border: 1px solid var(--border);
-    }
-    button.secondary:hover:not(:disabled) { background: rgba(255,255,255,0.05); }
-    .canvas-wrap {
-      margin-top: 14px;
-      background: var(--panel-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px;
-      overflow: auto;
-      max-height: 480px;
-      text-align: center;
-    }
-    canvas {
-      max-width: 100%;
-      height: auto;
-      border-radius: 6px;
-    }
-    .status {
-      margin-top: 10px;
-      font-size: 13px;
-      color: var(--muted);
-    }
-    .status.ok { color: var(--ok); }
-    .status.err { color: var(--err); }
-    .ocr-id-badge {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12px;
-      color: var(--accent);
-      margin-top: 6px;
-    }
-    .metrics-grid {
-      display: grid;
-      grid-template-columns: repeat(5, 1fr);
-      gap: 8px;
-      margin-bottom: 14px;
-    }
-    @media (max-width: 720px) {
-      .metrics-grid { grid-template-columns: repeat(2, 1fr); }
-    }
-    .metric-box {
-      background: var(--panel-2);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px;
-    }
-    .metric-label {
-      font-size: 10px;
-      color: var(--muted);
-      text-transform: uppercase;
-    }
-    .metric-value {
-      font-size: 15px;
-      font-weight: 700;
-      color: var(--accent);
-      margin-top: 2px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    }
-    .tabs {
-      display: flex;
-      gap: 8px;
-      margin-bottom: 12px;
-      flex-wrap: wrap;
-    }
-    .tab-btn {
-      background: var(--panel-2);
-      color: var(--muted);
-      border: 1px solid var(--border);
-      padding: 7px 12px;
-      font-size: 13px;
-    }
-    .tab-btn.active {
-      background: var(--accent);
-      color: #082f49;
-      border-color: var(--accent);
-    }
-    textarea {
-      width: 100%;
-      min-height: 270px;
-      background: var(--panel-2);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 13px;
-      resize: vertical;
-    }
-    .lines-list {
-      max-height: 360px;
-      overflow: auto;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .line-item {
-      background: var(--panel-2);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px 12px;
-      display: flex;
-      justify-content: space-between;
-      gap: 10px;
-      align-items: baseline;
-      font-size: 13px;
-    }
-    .line-left {
-      display: flex;
-      gap: 10px;
-      align-items: baseline;
-    }
-    .line-idx {
-      color: var(--accent);
-      font-family: monospace;
-      font-weight: 600;
-      flex-shrink: 0;
-    }
-    .line-ms {
-      color: var(--muted);
-      font-family: monospace;
-      font-size: 12px;
-      flex-shrink: 0;
-    }
-    .hidden { display: none; }
-  </style>
-</head>
-<body>
-  <header>
-    <h1>Vietnamese OCR + Split Extractors (Rule / LLM)</h1>
-    <div class="meta" id="serverMeta">Đang kiểm tra trạng thái...</div>
-  </header>
-
-  <div class="container">
-    <div class="card">
-      <h2>1. Điều khiển OCR & Trích xuất</h2>
-
-      <div class="step-box">
-        <div class="step-title">Phần 1: Chạy OCR (Lưu kết quả OCR để thử nghiệm trích xuất nhiều lần)</div>
-        <div class="dropzone" id="dropzone">
-          <input type="file" id="fileInput" accept="image/*,.pdf,application/pdf" hidden />
-          <p><strong>Chọn file ảnh hoặc PDF</strong> hoặc kéo thả vào đây</p>
-          <p>Hỗ trợ JPG, PNG, WEBP, BMP, TIF, PDF</p>
-        </div>
-
-        <div class="params-row">
-          <label>
-            Det Model:
-            <select id="detModelSelect"></select>
-          </label>
-          <label>
-            VietOCR:
-            <select id="vietWeightsSelect"></select>
-          </label>
-        </div>
-
-        <div class="params-row">
-          <label>
-            Min Width:
-            <input type="number" id="minWidthInput" min="0" max="4000" step="50" />
-          </label>
-          <label>
-            Crop Pad:
-            <input type="number" id="padInput" min="0" max="30" step="1" />
-          </label>
-          <label title="Tự nâng sang server_det + min_width>=1200 nếu ảnh nhỏ (<600px) hoặc mobile_det ra <8 box">
-            <input type="checkbox" id="autoEscalateCheckbox" checked />
-            Auto-escalate
-          </label>
-        </div>
-
-        <div class="params-row">
-          <button type="button" class="secondary" id="presetCccdBtn">Preset CCCD</button>
-          <button type="button" class="secondary" id="presetGpkdBtn">Preset GPKD nhỏ</button>
-        </div>
-
-        <div class="actions">
-          <button id="runOcrBtn" disabled>Chạy OCR</button>
-          <select id="pageSelect" class="hidden" title="Chọn trang PDF"></select>
-          <button type="button" class="secondary" id="toggleBoxesBtn" disabled>Ẩn/Hiện khung chữ</button>
-        </div>
-        <div class="ocr-id-badge" id="ocrIdDisplay">OCR Session: chưa có</div>
-      </div>
-
-      <div class="step-box">
-        <div class="step-title">Phần 2 & 3: Trích xuất JSON (Không cần OCR lại)</div>
-        <div class="params-row">
-          <label>
-            Chế độ:
-            <select id="extractModeSelect">
-              <option value="rule">Không dùng LLM (Rule / Regex)</option>
-              <option value="llm">Dùng LLM (Ollama JSON Schema)</option>
-            </select>
-          </label>
-          <label>
-            Schema:
-            <select id="schemaTypeSelect"></select>
-          </label>
-        </div>
-
-        <div class="params-row" id="llmModelRow">
-          <label>
-            Model LLM (Ollama):
-            <select id="llmModelSelect"></select>
-          </label>
-        </div>
-
-        <div class="actions">
-          <button id="runExtractBtn" disabled>Trích xuất JSON (Không OCR lại)</button>
-          <button type="button" class="secondary" id="copyResultBtn" disabled>Copy kết quả</button>
-        </div>
-      </div>
-
-      <div class="status" id="statusText">Chưa chọn file.</div>
-
-      <div class="canvas-wrap">
-        <canvas id="previewCanvas"></canvas>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>2. Kết quả Trích xuất & Văn bản OCR</h2>
-
-      <div class="metrics-grid">
-        <div class="metric-box">
-          <div class="metric-label">Detection</div>
-          <div class="metric-value" id="mDet">-</div>
-        </div>
-        <div class="metric-box">
-          <div class="metric-label">Recognition</div>
-          <div class="metric-value" id="mRec">-</div>
-        </div>
-        <div class="metric-box">
-          <div class="metric-label">Extract</div>
-          <div class="metric-value" id="mExtract">-</div>
-        </div>
-        <div class="metric-box">
-          <div class="metric-label">Tổng OCR</div>
-          <div class="metric-value" id="mOcrTotal">-</div>
-        </div>
-        <div class="metric-box">
-          <div class="metric-label">Tốc độ OCR</div>
-          <div class="metric-value" id="mSpeed">-</div>
-        </div>
-      </div>
-
-      <div class="tabs">
-        <button type="button" class="tab-btn active" data-tab="extracted">JSON Trích xuất</button>
-        <button type="button" class="tab-btn" data-tab="full">Văn bản OCR</button>
-        <button type="button" class="tab-btn" data-tab="lines">Từng dòng (<span id="lineCountBadge">0</span>)</button>
-        <button type="button" class="tab-btn" data-tab="json">Raw Payload</button>
-      </div>
-
-      <div id="tab-extracted">
-        <textarea id="extractedJsonArea" placeholder="Bấm Chạy OCR trước, sau đó chọn chế độ (Không dùng LLM / Dùng LLM) và bấm Trích xuất JSON..."></textarea>
-      </div>
-
-      <div id="tab-full" class="hidden">
-        <textarea id="fullTextArea" placeholder="Văn bản thô sau OCR sẽ hiển thị tại đây..."></textarea>
-      </div>
-
-      <div id="tab-lines" class="lines-list hidden"></div>
-
-      <div id="tab-json" class="hidden">
-        <textarea id="jsonArea" readonly></textarea>
-      </div>
-    </div>
-  </div>
-
-  <script>
-    const fileInput = document.getElementById("fileInput");
-    const dropzone = document.getElementById("dropzone");
-    const detModelSelect = document.getElementById("detModelSelect");
-    const vietWeightsSelect = document.getElementById("vietWeightsSelect");
-    const minWidthInput = document.getElementById("minWidthInput");
-    const padInput = document.getElementById("padInput");
-    const autoEscalateCheckbox = document.getElementById("autoEscalateCheckbox");
-    const presetCccdBtn = document.getElementById("presetCccdBtn");
-    const presetGpkdBtn = document.getElementById("presetGpkdBtn");
-    const runOcrBtn = document.getElementById("runOcrBtn");
-    const pageSelect = document.getElementById("pageSelect");
-    const toggleBoxesBtn = document.getElementById("toggleBoxesBtn");
-    const ocrIdDisplay = document.getElementById("ocrIdDisplay");
-
-    const extractModeSelect = document.getElementById("extractModeSelect");
-    const schemaTypeSelect = document.getElementById("schemaTypeSelect");
-    const llmModelRow = document.getElementById("llmModelRow");
-    const llmModelSelect = document.getElementById("llmModelSelect");
-    const runExtractBtn = document.getElementById("runExtractBtn");
-    const copyResultBtn = document.getElementById("copyResultBtn");
-
-    const statusText = document.getElementById("statusText");
-    const serverMeta = document.getElementById("serverMeta");
-    const canvas = document.getElementById("previewCanvas");
-    const ctx = canvas.getContext("2d");
-
-    const extractedJsonArea = document.getElementById("extractedJsonArea");
-    const fullTextArea = document.getElementById("fullTextArea");
-    const jsonArea = document.getElementById("jsonArea");
-    const linesContainer = document.getElementById("tab-lines");
-    const lineCountBadge = document.getElementById("lineCountBadge");
-
-    const mDet = document.getElementById("mDet");
-    const mRec = document.getElementById("mRec");
-    const mExtract = document.getElementById("mExtract");
-    const mOcrTotal = document.getElementById("mOcrTotal");
-    const mSpeed = document.getElementById("mSpeed");
-
-    let currentFile = null;
-    let currentImage = null;
-    let currentLines = [];
-    let currentPages = [];
-    let lastResultIsPdf = false;
-    let showBoxes = true;
-    let activeTab = "extracted";
-
-    let lastOcrId = null;
-    let lastOcrText = "";
-    let lastOcrLines = [];
-    let lastExtractionResult = null;
-
-    function dataIsPdf() {
-      return lastResultIsPdf;
-    }
-
-    function syncLlmVisibility() {
-      llmModelRow.classList.toggle("hidden", extractModeSelect.value !== "llm");
-    }
-
-    function populateSelect(selectEl, options, selectedValue) {
-      selectEl.innerHTML = "";
-      const list = Array.isArray(options) && options.length > 0 ? options : [];
-      if (selectedValue && !list.includes(selectedValue)) {
-        list.unshift(selectedValue);
-      }
-      if (list.length === 0 && selectedValue) {
-        list.push(selectedValue);
-      }
-      list.forEach((optVal) => {
-        const opt = document.createElement("option");
-        opt.value = optVal;
-        opt.textContent = optVal;
-        if (optVal === selectedValue) opt.selected = true;
-        selectEl.appendChild(opt);
-      });
-    }
-
-    async function loadHealth() {
-      try {
-        const res = await fetch("/health");
-        const data = await res.json();
-        const ollamaStatus = data.ollama_online ? "online" : "offline";
-        serverMeta.textContent = `Device: ${data.device} | OCR: ${data.det_model}/${data.weights} | Ollama (${ollamaStatus}): ${data.default_llm_model}`;
-
-        populateSelect(detModelSelect, data.available_det_models, data.det_model);
-        populateSelect(vietWeightsSelect, data.available_viet_weights, data.weights);
-        populateSelect(llmModelSelect, data.available_llm_models, data.default_llm_model);
-        populateSelect(schemaTypeSelect, data.available_schema_types, "auto");
-
-        if (!minWidthInput.value) minWidthInput.value = data.det_min_width ?? 850;
-        if (!padInput.value) padInput.value = data.crop_pad ?? 4;
-        if (typeof data.auto_escalate === "boolean") autoEscalateCheckbox.checked = data.auto_escalate;
-      } catch {
-        serverMeta.textContent = "Không kết nối được /health";
-        populateSelect(detModelSelect, ["PP-OCRv4_mobile_det", "PP-OCRv4_server_det"], "PP-OCRv4_mobile_det");
-        populateSelect(vietWeightsSelect, ["vgg_transformer", "vgg_seq2seq"], "vgg_transformer");
-        populateSelect(llmModelSelect, ["qwen3:8b"], "qwen3:8b");
-        populateSelect(schemaTypeSelect, ["auto", "cccd", "gpkd", "general"], "auto");
-      }
-      syncLlmVisibility();
-    }
-
-    extractModeSelect.addEventListener("change", syncLlmVisibility);
-
-    presetCccdBtn.addEventListener("click", () => {
-      detModelSelect.value = "PP-OCRv4_mobile_det";
-      minWidthInput.value = 850;
-      padInput.value = 4;
-      autoEscalateCheckbox.checked = true;
-      schemaTypeSelect.value = "cccd";
-    });
-
-    presetGpkdBtn.addEventListener("click", () => {
-      detModelSelect.value = "PP-OCRv4_server_det";
-      minWidthInput.value = 1200;
-      padInput.value = 6;
-      autoEscalateCheckbox.checked = false;
-      schemaTypeSelect.value = "gpkd";
-    });
-
-    function drawPreview() {
-      const selectedPage = currentPages.length > 0 && dataIsPdf() ? Number(pageSelect.value || 1) : null;
-      const boxesToDraw = selectedPage
-        ? currentLines.filter((item) => Number(item.page) === selectedPage)
-        : currentLines;
-
-      const pageObj = selectedPage
-        ? currentPages.find((p) => Number(p.page) === selectedPage)
-        : currentPages[0];
-
-      let baseW = pageObj?.width || 800;
-      let baseH = pageObj?.height || 1000;
-
-      if (currentImage && currentImage.naturalWidth > 0 && currentImage.naturalHeight > 0) {
-        baseW = currentImage.naturalWidth;
-        baseH = currentImage.naturalHeight;
-      } else if (!pageObj && Array.isArray(boxesToDraw) && boxesToDraw.length > 0) {
-        let maxX = 800;
-        let maxY = 1000;
-        boxesToDraw.forEach((item) => {
-          (item.box || []).forEach((pt) => {
-            if (Array.isArray(pt) && pt.length >= 2) {
-              if (pt[0] + 40 > maxX) maxX = Math.ceil(pt[0] + 40);
-              if (pt[1] + 40 > maxY) maxY = Math.ceil(pt[1] + 40);
-            }
-          });
-        });
-        baseW = maxX;
-        baseH = maxY;
-      } else if (!currentImage && (!Array.isArray(boxesToDraw) || boxesToDraw.length === 0)) {
-        canvas.width = 0;
-        canvas.height = 0;
-        return;
-      }
-
-      canvas.width = baseW;
-      canvas.height = baseH;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-      if (currentImage && currentImage.naturalWidth > 0) {
-        ctx.drawImage(currentImage, 0, 0, canvas.width, canvas.height);
-      } else {
-        ctx.fillStyle = "#0b1220";
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-      }
-
-      if (showBoxes && Array.isArray(boxesToDraw)) {
-        ctx.lineWidth = Math.max(2, Math.round(canvas.width / 500));
-        ctx.font = `${Math.max(12, Math.round(canvas.width / 70))}px sans-serif`;
-
-        boxesToDraw.forEach((item, idx) => {
-          const box = item.box;
-          if (!Array.isArray(box) || box.length < 4) return;
-          ctx.strokeStyle = "#22c55e";
-          ctx.beginPath();
-          ctx.moveTo(box[0][0], box[0][1]);
-          for (let i = 1; i < box.length; i++) {
-            ctx.lineTo(box[i][0], box[i][1]);
-          }
-          ctx.closePath();
-          ctx.stroke();
-
-          ctx.fillStyle = "#ef4444";
-          ctx.fillText(String(item.index ?? idx), box[0][0], Math.max(14, box[0][1] - 4));
-        });
-      }
-    }
-
-    function handleFileSelected(file) {
-      if (!file) return;
-      currentFile = file;
-      currentLines = [];
-      currentPages = [];
-      lastResultIsPdf = false;
-      lastOcrId = null;
-      lastOcrText = "";
-      lastOcrLines = [];
-      lastExtractionResult = null;
-
-      ocrIdDisplay.textContent = "OCR Session: chưa chạy OCR cho file mới";
-      runExtractBtn.disabled = true;
-      pageSelect.classList.add("hidden");
-      pageSelect.innerHTML = "";
-      runOcrBtn.disabled = false;
-      toggleBoxesBtn.disabled = true;
-      statusText.className = "status";
-      statusText.textContent = `Đã chọn: ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
-
-      const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
-      if (isPdf) {
-        currentImage = null;
-        canvas.width = 0;
-        canvas.height = 0;
-        statusText.textContent += " — Bấm Chạy OCR để render và nhận diện.";
-        return;
-      }
-
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const img = new Image();
-        img.onload = () => {
-          currentImage = img;
-          drawPreview();
-        };
-        img.src = e.target.result;
-      };
-      reader.readAsDataURL(file);
-    }
-
-    dropzone.addEventListener("click", () => fileInput.click());
-    fileInput.addEventListener("change", (e) => handleFileSelected(e.target.files[0]));
-
-    dropzone.addEventListener("dragover", (e) => {
-      e.preventDefault();
-      dropzone.classList.add("dragover");
-    });
-    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
-    dropzone.addEventListener("drop", (e) => {
-      e.preventDefault();
-      dropzone.classList.remove("dragover");
-      if (e.dataTransfer.files.length > 0) {
-        handleFileSelected(e.dataTransfer.files[0]);
-      }
-    });
-
-    pageSelect.addEventListener("change", () => drawPreview());
-
-    toggleBoxesBtn.addEventListener("click", () => {
-      showBoxes = !showBoxes;
-      drawPreview();
-    });
-
-    copyResultBtn.addEventListener("click", async () => {
-      let textToCopy = extractedJsonArea.value;
-      if (activeTab === "full") textToCopy = fullTextArea.value;
-      else if (activeTab === "json") textToCopy = jsonArea.value;
-      await navigator.clipboard.writeText(textToCopy);
-      statusText.className = "status ok";
-      statusText.textContent = "Đã copy nội dung tab hiện tại vào clipboard.";
-    });
-
-    document.querySelectorAll(".tab-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        activeTab = btn.dataset.tab;
-        document.getElementById("tab-extracted").classList.toggle("hidden", activeTab !== "extracted");
-        document.getElementById("tab-full").classList.toggle("hidden", activeTab !== "full");
-        linesContainer.classList.toggle("hidden", activeTab !== "lines");
-        document.getElementById("tab-json").classList.toggle("hidden", activeTab !== "json");
-      });
-    });
-
-    function refreshRawPayload() {
-      jsonArea.value = JSON.stringify({
-        ocr_id: lastOcrId,
-        is_pdf: lastResultIsPdf,
-        page_count: currentPages.length,
-        line_count: currentLines.length,
-        full_text: lastOcrText,
-        extraction: lastExtractionResult,
-        pages: currentPages,
-        lines: currentLines,
-      }, null, 2);
-    }
-
-    runOcrBtn.addEventListener("click", async () => {
-      if (!currentFile) return;
-      runOcrBtn.disabled = true;
-      runExtractBtn.disabled = true;
-      statusText.className = "status";
-      statusText.textContent = "Phần 1: Đang chạy OCR...";
-
-      const formData = new FormData();
-      formData.append("file", currentFile);
-      if (detModelSelect.value) formData.append("det_model", detModelSelect.value);
-      if (vietWeightsSelect.value) formData.append("viet_weights", vietWeightsSelect.value);
-      if (minWidthInput.value !== "") formData.append("det_min_width", minWidthInput.value);
-      if (padInput.value !== "") formData.append("pad", padInput.value);
-      formData.append("auto_escalate", autoEscalateCheckbox.checked ? "true" : "false");
-
-      try {
-        const res = await fetch("/ocr", { method: "POST", body: formData });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.detail || `HTTP ${res.status}`);
-        }
-
-        lastOcrId = data.ocr_id;
-        lastOcrText = data.full_text || "";
-        lastOcrLines = data.lines || [];
-        lastExtractionResult = null;
-
-        currentLines = lastOcrLines;
-        currentPages = data.pages || [];
-        lastResultIsPdf = Boolean(data.is_pdf);
-        showBoxes = true;
-
-        ocrIdDisplay.textContent = `OCR Session: ${lastOcrId} (đã lưu — có thể trích xuất nhiều lần không cần OCR lại)`;
-        runExtractBtn.disabled = false;
-
-        if (currentPages.length > 0 && lastResultIsPdf) {
-          pageSelect.innerHTML = "";
-          currentPages.forEach((p) => {
-            const opt = document.createElement("option");
-            opt.value = String(p.page);
-            opt.textContent = `Trang ${p.page} (${p.page_ms} ms)`;
-            pageSelect.appendChild(opt);
-          });
-          pageSelect.classList.remove("hidden");
-        } else {
-          pageSelect.classList.add("hidden");
-        }
-
-        drawPreview();
-
-        const timing = data.timing || {};
-        mDet.textContent = timing.det_ms !== undefined ? `${timing.det_ms} ms` : "-";
-        mRec.textContent = timing.rec_ms !== undefined ? `${timing.rec_ms} ms` : "-";
-        mOcrTotal.textContent = timing.total_ms !== undefined ? `${timing.total_ms} ms` : "-";
-        mSpeed.textContent = timing.lines_per_sec !== undefined ? `${timing.lines_per_sec} l/s` : "-";
-        mExtract.textContent = "-";
-
-        fullTextArea.value = lastOcrText;
-        extractedJsonArea.value = "";
-        lineCountBadge.textContent = String(currentLines.length);
-
-        linesContainer.innerHTML = "";
-        currentLines.forEach((item, idx) => {
-          const div = document.createElement("div");
-          div.className = "line-item";
-          const pagePrefix = item.page ? `[T${item.page}] ` : "";
-          const lineMsText = item.rec_ms !== undefined ? `${item.rec_ms} ms` : "";
-          div.innerHTML = `
-            <div class="line-left">
-              <span class="line-idx">#${item.index ?? idx}</span>
-              <span>${pagePrefix}${(item.text || "").replace(/</g, "&lt;")}</span>
-            </div>
-            <span class="line-ms">${lineMsText}</span>
-          `;
-          linesContainer.appendChild(div);
-        });
-
-        refreshRawPayload();
-        toggleBoxesBtn.disabled = currentLines.length === 0;
-        copyResultBtn.disabled = !lastOcrText;
-
-        statusText.className = "status ok";
-        statusText.textContent = `OCR xong (${timing.total_ms ?? "-"} ms, ${currentLines.length} dòng). Chọn chế độ trích xuất và bấm Trích xuất JSON.`;
-      } catch (err) {
-        statusText.className = "status err";
-        statusText.textContent = `Lỗi OCR: ${err.message}`;
-      } finally {
-        runOcrBtn.disabled = false;
-        if (lastOcrId) runExtractBtn.disabled = false;
-      }
-    });
-
-    runExtractBtn.addEventListener("click", async () => {
-      if (!lastOcrId && !lastOcrText) return;
-      runExtractBtn.disabled = true;
-      const mode = extractModeSelect.value;
-      statusText.className = "status";
-      statusText.textContent = mode === "llm"
-        ? `Phần 2: Đang trích xuất bằng LLM (${llmModelSelect.value}) trên kết quả OCR đã lưu...`
-        : "Phần 3: Đang trích xuất không dùng LLM (Rule/Regex) trên kết quả OCR đã lưu...";
-
-      const endpoint = mode === "llm" ? "/extract/llm" : "/extract/rule";
-      const bodyPayload = {
-        ocr_id: lastOcrId,
-        ocr_text: lastOcrText,
-        lines: lastOcrLines,
-        schema_type: schemaTypeSelect.value || "auto",
-        llm_model: mode === "llm" ? (llmModelSelect.value || null) : null,
-      };
-
-      try {
-        const res = await fetch(endpoint, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(bodyPayload),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.detail || `HTTP ${res.status}`);
-        }
-
-        lastExtractionResult = data.extraction || data;
-        mExtract.textContent = lastExtractionResult.extract_ms !== undefined
-          ? `${lastExtractionResult.extract_ms} ms`
-          : "-";
-
-        extractedJsonArea.value = JSON.stringify(
-          lastExtractionResult.data ?? lastExtractionResult,
-          null,
-          2
-        );
-        refreshRawPayload();
-        copyResultBtn.disabled = !extractedJsonArea.value;
-
-        statusText.className = "status ok";
-        statusText.textContent = `Trích xuất xong (${mode.toUpperCase()}, ${lastExtractionResult.extract_ms ?? "-"} ms) — không cần OCR lại.`;
-      } catch (err) {
-        statusText.className = "status err";
-        statusText.textContent = `Lỗi trích xuất: ${err.message}`;
-      } finally {
-        runExtractBtn.disabled = false;
-      }
-    });
-
-    loadHealth();
-  </script>
-</body>
-</html>
-"""
-
-
-@app.get("/", response_class=HTMLResponse)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/", include_in_schema=False)
 def index_page():
-    return HTML_PAGE
+    if not TEMPLATE_INDEX.exists():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Không tìm thấy file frontend tại {TEMPLATE_INDEX}",
+        )
+    return FileResponse(TEMPLATE_INDEX, media_type="text/html; charset=utf-8")
 
 
 @app.get("/health")
@@ -1091,11 +267,10 @@ async def run_ocr_only(
 @app.post("/extract/llm")
 async def extract_endpoint_llm(req: ExtractRequest):
     """Phần 2: Trích xuất JSON dùng LLM (Ollama) từ ocr_id hoặc ocr_text/lines có sẵn."""
-    if req.schema_type and req.schema_type not in AVAILABLE_SCHEMA_TYPES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"schema_type không hợp lệ. Hỗ trợ: {', '.join(AVAILABLE_SCHEMA_TYPES)}.",
-        )
+    try:
+        normalized_schema = normalize_llm_schema_type(req.schema_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     session = _get_ocr_session(req.ocr_id)
     ocr_text = req.ocr_text if req.ocr_text is not None else (session.get("full_text", "") if session else "")
@@ -1108,16 +283,29 @@ async def extract_endpoint_llm(req: ExtractRequest):
         )
 
     try:
-        extraction = extract_with_llm(
+        t0 = time.perf_counter()
+        raw_result = extract_with_llm(
             ocr_text=ocr_text or "",
             lines=lines,
-            schema_type=req.schema_type,
+            schema_type=normalized_schema,
             model=req.llm_model,
             base_url=DEFAULT_OLLAMA_BASE_URL,
         )
+        extract_ms = round((time.perf_counter() - t0) * 1000, 2)
+
+        clean_data = {
+            k: v for k, v in raw_result.items()
+            if k not in ("elapsed_seconds", "ollama_total_seconds")
+        }
         return {
             "ocr_id": req.ocr_id,
-            "extraction": extraction,
+            "extraction": {
+                "mode": "llm",
+                "schema_type": normalized_schema,
+                "model": req.llm_model or DEFAULT_OLLAMA_MODEL,
+                "extract_ms": extract_ms,
+                "data": clean_data,
+            },
         }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Lỗi trích xuất LLM: {exc}") from exc
@@ -1126,11 +314,10 @@ async def extract_endpoint_llm(req: ExtractRequest):
 @app.post("/extract/rule")
 async def extract_endpoint_rule(req: ExtractRequest):
     """Phần 3: Trích xuất JSON không dùng LLM (rule + regex) từ ocr_id hoặc lines/ocr_text có sẵn."""
-    if req.schema_type and req.schema_type not in AVAILABLE_SCHEMA_TYPES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"schema_type không hợp lệ. Hỗ trợ: {', '.join(AVAILABLE_SCHEMA_TYPES)}.",
-        )
+    try:
+        normalized_schema = normalize_rule_schema_type(req.schema_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     session = _get_ocr_session(req.ocr_id)
     lines = req.lines if req.lines is not None else (session.get("lines", []) if session else [])
@@ -1143,14 +330,22 @@ async def extract_endpoint_rule(req: ExtractRequest):
         )
 
     try:
-        extraction = extract_without_llm(
+        t0 = time.perf_counter()
+        raw_result = extract_without_llm(
             lines=lines,
             ocr_text=ocr_text or "",
-            schema_type=req.schema_type,
+            schema_type=normalized_schema,
         )
+        extract_ms = round((time.perf_counter() - t0) * 1000, 2)
+
         return {
             "ocr_id": req.ocr_id,
-            "extraction": extraction,
+            "extraction": {
+                "mode": "rule",
+                "schema_type": normalized_schema,
+                "extract_ms": extract_ms,
+                "data": raw_result,
+            },
         }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Lỗi trích xuất rule: {exc}") from exc
