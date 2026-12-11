@@ -1,184 +1,309 @@
+from __future__ import annotations
+
 import json
 import os
-import time
+import re
 import urllib.error
 import urllib.request
-from typing import Literal
-from pydantic import BaseModel, Field
+from typing import Any, Optional
 
-DEFAULT_OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
-DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_EXTRACT_MODEL", "qwen3:8b")
+AVAILABLE_SCHEMA_TYPES: list[str] = [
+    "cccd",
+    "cccd_front",
+    "cccd_back",
+    "gpkd",
+]
 
-AVAILABLE_SCHEMA_TYPES = ["auto", "cccd", "gpkd", "general"]
+DEFAULT_OLLAMA_BASE_URL: str = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+DEFAULT_OLLAMA_MODEL: str = os.getenv("CCCD_LLM_MODEL", "qwen3:8b")
 
+_DEFAULT_FRONT_SCHEMA: dict[str, Any] = {
+    "so_cccd": None,
+    "ho_ten": None,
+    "ngay_sinh": None,
+    "gioi_tinh": None,
+    "quoc_tich": None,
+    "que_quan": None,
+    "noi_thuong_tru": None,
+    "co_gia_tri_den": None,
+}
 
-class CCCDSchema(BaseModel):
-    so_cccd: str | None = Field(default=None, description="Số CCCD / mã định danh cá nhân (12 chữ số nếu có)")
-    ho_ten: str | None = Field(default=None, description="Họ và tên đầy đủ")
-    ngay_sinh: str | None = Field(default=None, description="Ngày sinh (định dạng dd/mm/yyyy nếu có)")
-    gioi_tinh: str | None = Field(default=None, description="Giới tính (Nam / Nữ / khác)")
-    quoc_tich: str | None = Field(default=None, description="Quốc tịch")
-    que_quan: str | None = Field(default=None, description="Quê quán / Nơi đăng ký khai sinh")
-    noi_thuong_tru: str | None = Field(default=None, description="Nơi thường trú")
-    ngay_het_han: str | None = Field(default=None, description="Có giá trị đến / Ngày hết hạn")
+_DEFAULT_BACK_SCHEMA: dict[str, Any] = {
+    "dac_diem_nhan_dang": None,
+    "ngay_cap": None,
+    "mrz": [],
+}
 
-
-class GPKDSchema(BaseModel):
-    ten_doanh_nghiep: str | None = Field(default=None, description="Tên doanh nghiệp / chi nhánh / hộ kinh doanh")
-    ma_so_doanh_nghiep: str | None = Field(default=None, description="Mã số doanh nghiệp / mã số thuế / số giấy chứng nhận")
-    ngay_cap: str | None = Field(default=None, description="Ngày cấp hoặc ngày đăng ký thay đổi gần nhất")
-    dia_chi_tru_so: str | None = Field(default=None, description="Địa chỉ trụ sở chính hoặc địa điểm hoạt động")
-    nguoi_dai_dien: str | None = Field(default=None, description="Người đại diện theo pháp luật / người đứng đầu")
-    von_dieu_le: str | None = Field(default=None, description="Vốn điều lệ nếu có")
-
-
-class KeyValueItem(BaseModel):
-    key: str = Field(description="Tên trường thông tin")
-    value: str | None = Field(default=None, description="Giá trị trích xuất được")
-
-
-class GeneralDocumentSchema(BaseModel):
-    loai_tai_lieu: str | None = Field(default=None, description="Loại giấy tờ hoặc tài liệu nhận diện được")
-    tieu_de: str | None = Field(default=None, description="Tiêu đề chính của tài liệu nếu có")
-    thong_tin_chinh: list[KeyValueItem] = Field(
-        default_factory=list,
-        description="Danh sách các cặp trường thông tin quan trọng trích xuất từ văn bản",
-    )
-    ghi_chu_loi_ocr: list[str] = Field(
-        default_factory=list,
-        description="Các đoạn mờ, đứt nét hoặc nghi ngờ lỗi OCR không tự suy đoán",
-    )
-
-
-class AutoExtractionEnvelope(BaseModel):
-    detected_doc_type: Literal["cccd", "gpkd", "general"] = Field(
-        description="Phân loại tài liệu dựa trên nội dung OCR"
-    )
-    cccd: CCCDSchema | None = Field(default=None, description="Điền khi là CCCD/CMND, ngược lại để null")
-    gpkd: GPKDSchema | None = Field(default=None, description="Điền khi là Giấy phép đăng ký kinh doanh / chi nhánh, ngược lại để null")
-    general: GeneralDocumentSchema | None = Field(default=None, description="Điền khi là tài liệu khác hoặc bổ sung thông tin tổng quát")
-
-
-SCHEMA_MAP: dict[str, type[BaseModel]] = {
-    "auto": AutoExtractionEnvelope,
-    "cccd": CCCDSchema,
-    "gpkd": GPKDSchema,
-    "general": GeneralDocumentSchema,
+_DEFAULT_GPKD_SCHEMA: dict[str, Any] = {
+    "ma_so_doanh_nghiep": None,
+    "ten_cong_ty": None,
+    "ten_tieng_anh": None,
+    "ten_viet_tat": None,
+    "dia_chi_tru_so": None,
+    "von_dieu_le": None,
+    "nguoi_dai_dien_phap_luat": None,
+    "ngay_cap": None,
+    "loai_hinh": None,
 }
 
 
-def list_ollama_models(base_url: str = DEFAULT_OLLAMA_BASE_URL, timeout: float = 5.0) -> list[str]:
-    url = f"{base_url.rstrip('/')}/api/tags"
-    req = urllib.request.Request(url, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        models: list[str] = []
-        for item in data.get("models", []):
-            name = item.get("name") or item.get("model")
-            if name and name not in models:
-                models.append(name)
-        return models
-    except Exception:
+def normalize_schema_type(schema_type: Optional[str]) -> str:
+    val = (schema_type or "cccd").strip().lower()
+    mapping = {
+        "": "cccd",
+        "auto": "cccd",
+        "cccd": "cccd",
+        "two_parts": "cccd",
+        "cccd_two_parts": "cccd",
+        "front": "cccd_front",
+        "truoc": "cccd_front",
+        "mat_truoc": "cccd_front",
+        "cccd_front": "cccd_front",
+        "back": "cccd_back",
+        "sau": "cccd_back",
+        "mat_sau": "cccd_back",
+        "cccd_back": "cccd_back",
+        "gpkd": "gpkd",
+        "dkkd": "gpkd",
+        "business_license": "gpkd",
+        "enterprise": "gpkd",
+    }
+    normalized = mapping.get(val, val)
+    if normalized not in AVAILABLE_SCHEMA_TYPES:
+        raise ValueError(
+            "schema_type không hợp lệ. Hỗ trợ: cccd, cccd_front, cccd_back, gpkd."
+        )
+    return normalized
+
+
+def _item_to_text(item: Any) -> str:
+    if item is None:
+        return ""
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        for key in ("text", "line", "value", "content", "label", "ocr_text", "raw_text"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return ""
+    return str(item).strip()
+
+
+def _normalize_lines(items: Optional[Any]) -> list[str]:
+    if not items:
         return []
+    if isinstance(items, (str, dict)):
+        raw_text = _item_to_text(items)
+        return [part.strip() for part in re.split(r"[\r\n]+", raw_text) if part and part.strip()]
+    result: list[str] = []
+    for item in items:
+        text = _item_to_text(item)
+        if text:
+            result.extend(part.strip() for part in re.split(r"[\r\n]+", text) if part and part.strip())
+    return result
 
 
-def check_ollama_health(base_url: str = DEFAULT_OLLAMA_BASE_URL, timeout: float = 3.0) -> bool:
-    url = f"{base_url.rstrip('/')}/api/tags"
-    req = urllib.request.Request(url, method="GET")
+def check_ollama_health(base_url: Optional[str] = None, timeout: float = 3.0) -> bool:
+    url = (base_url or DEFAULT_OLLAMA_BASE_URL).rstrip("/")
     try:
+        req = urllib.request.Request(f"{url}/api/tags", method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status == 200
-    except Exception:
+    except (urllib.error.URLError, TimeoutError, ValueError):
         return False
 
 
-def extract_with_llm(
-    ocr_text: str,
-    lines: list[dict] | None = None,
-    schema_type: str = "auto",
-    model: str | None = None,
-    base_url: str = DEFAULT_OLLAMA_BASE_URL,
-    timeout: float = 180.0,
-) -> dict:
-    """Trích xuất JSON có cấu trúc từ kết quả OCR có sẵn qua Ollama."""
-    t_start = time.perf_counter()
-    eff_schema_type = schema_type if schema_type in SCHEMA_MAP else "auto"
-    schema_cls = SCHEMA_MAP[eff_schema_type]
-    eff_model = (model or DEFAULT_OLLAMA_MODEL).strip() or DEFAULT_OLLAMA_MODEL
+def list_ollama_models(base_url: Optional[str] = None, timeout: float = 5.0) -> list[str]:
+    url = (base_url or DEFAULT_OLLAMA_BASE_URL).rstrip("/")
+    try:
+        req = urllib.request.Request(f"{url}/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        models = payload.get("models", [])
+        names: list[str] = []
+        for item in models:
+            name = item.get("name") or item.get("model")
+            if name and name not in names:
+                names.append(name)
+        return names or [DEFAULT_OLLAMA_MODEL]
+    except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
+        return [DEFAULT_OLLAMA_MODEL]
 
-    effective_text = (ocr_text or "").strip()
-    if not effective_text and lines:
-        effective_text = "\n".join(
-            str(item.get("text", "")).strip()
-            for item in lines
-            if str(item.get("text", "")).strip()
-        )
 
-    if not effective_text:
-        return {
-            "mode": "llm",
-            "schema_type": eff_schema_type,
-            "model": eff_model,
-            "extract_ms": round((time.perf_counter() - t_start) * 1000, 2),
-            "data": None,
-            "warning": "Văn bản OCR rỗng, bỏ qua trích xuất LLM.",
+def _extract_json_block(raw: str) -> dict[str, Any]:
+    cleaned = (raw or "").strip()
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
+    if fence_match:
+        cleaned = fence_match.group(1)
+    else:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            cleaned = cleaned[start : end + 1]
+    return json.loads(cleaned)
+
+
+def _normalize_two_parts(parsed: dict[str, Any], schema_type: str) -> dict[str, Any]:
+    raw_truoc = parsed.get("truoc")
+    raw_sau = parsed.get("sau")
+
+    truoc_out: Optional[dict[str, Any]] = None
+    if schema_type in ("cccd", "cccd_front") and isinstance(raw_truoc, dict):
+        truoc_out = {k: raw_truoc.get(k, v) for k, v in _DEFAULT_FRONT_SCHEMA.items()}
+        if all(val is None for val in truoc_out.values()):
+            truoc_out = None
+
+    sau_out: Optional[dict[str, Any]] = None
+    if schema_type in ("cccd", "cccd_back") and isinstance(raw_sau, dict):
+        sau_out = {
+            "dac_diem_nhan_dang": raw_sau.get("dac_diem_nhan_dang"),
+            "ngay_cap": raw_sau.get("ngay_cap"),
+            "mrz": raw_sau.get("mrz") if isinstance(raw_sau.get("mrz"), list) else [],
         }
+        if (
+            sau_out["dac_diem_nhan_dang"] is None
+            and sau_out["ngay_cap"] is None
+            and not sau_out["mrz"]
+        ):
+            sau_out = None
 
-    system_prompt = (
-        "Bạn là chuyên gia trích xuất thông tin có cấu trúc từ kết quả OCR tài liệu tiếng Việt. "
-        "Nguyên tắc bắt buộc:\n"
-        "1. Chỉ sử dụng thông tin xuất hiện trong văn bản OCR; tuyệt đối không tự bịa hoặc suy đoán thông tin thiếu.\n"
-        "2. Nếu trường không có hoặc OCR bị mờ/đứt nét khó đọc, gán null (hoặc danh sách rỗng nếu phù hợp schema).\n"
-        "3. Văn bản OCR có thể bị ngắt dòng hoặc lệch dấu nhẹ do nhận diện từng dòng — hãy ghép ngữ cảnh hợp lý và giữ đúng dữ liệu gốc.\n"
-        "4. Chỉ xuất JSON hợp lệ tuân thủ chặt chẽ JSON schema được cung cấp."
-    )
-
-    user_prompt = (
-        f"Chế độ trích xuất: {eff_schema_type}\n"
-        "Hãy trích xuất thông tin thành JSON theo schema:\n"
-        f"{json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)}\n\n"
-        "Văn bản OCR:\n"
-        f"\"\"\"\n{effective_text}\n\"\"\""
-    )
-
-    payload = {
-        "model": eff_model,
-        "stream": False,
-        "format": schema_cls.model_json_schema(),
-        "options": {
-            "temperature": 0,
-        },
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+    return {
+        "truoc": truoc_out,
+        "sau": sau_out,
     }
 
-    chat_url = f"{base_url.rstrip('/')}/api/chat"
+
+def _normalize_gpkd(parsed: dict[str, Any]) -> Optional[dict[str, Any]]:
+    raw = parsed.get("gpkd") if isinstance(parsed.get("gpkd"), dict) else parsed
+    if not isinstance(raw, dict):
+        return None
+    out = {k: raw.get(k, v) for k, v in _DEFAULT_GPKD_SCHEMA.items()}
+    if all(val is None for val in out.values()):
+        return None
+    return out
+
+
+def _build_prompt(
+    lines: Optional[list[str]],
+    front_lines: Optional[list[str]],
+    back_lines: Optional[list[str]],
+    schema_type: str,
+) -> str:
+    parts: list[str] = []
+    if front_lines:
+        parts.append("DỮ LIỆU OCR MẶT TRƯỚC:\n" + "\n".join(front_lines))
+    if back_lines:
+        parts.append("DỮ LIỆU OCR MẶT SAU:\n" + "\n".join(back_lines))
+    if lines:
+        parts.append(f"DỮ LIỆU OCR (schema: {schema_type}):\n" + "\n".join(lines))
+
+    joined_data = "\n\n".join(parts)
+
+    if schema_type == "gpkd":
+        return f"""Bạn là bộ bóc tách thông tin Giấy chứng nhận đăng ký doanh nghiệp (GPKD) Việt Nam từ văn bản OCR.
+Hãy bóc tách và trả về DUY NHẤT một JSON hợp lệ gồm khóa "gpkd".
+Không bịa thông tin; nếu thiếu trường thì để null.
+
+Cấu trúc JSON bắt buộc:
+{{
+  "gpkd": {{
+    "ma_so_doanh_nghiep": string | null,
+    "ten_cong_ty": string | null,
+    "ten_tieng_anh": string | null,
+    "ten_viet_tat": string | null,
+    "dia_chi_tru_so": string | null,
+    "von_dieu_le": string | null,
+    "nguoi_dai_dien_phap_luat": string | null,
+    "ngay_cap": "dd/mm/yyyy" | null,
+    "loai_hinh": string | null
+  }}
+}}
+
+{joined_data}
+"""
+
+    return f"""Bạn là bộ bóc tách thông tin CCCD/Căn cước Việt Nam từ văn bản OCR.
+Hãy phân loại và trả về DUY NHẤT một JSON hợp lệ gồm đúng 2 khóa cấp cao nhất là "truoc" và "sau".
+Không bịa thông tin; nếu thiếu trường thì để null (hoặc [] cho "mrz"). Nếu không có dữ liệu cho mặt nào thì để null.
+
+Cấu trúc JSON bắt buộc:
+{{
+  "truoc": {{
+    "so_cccd": string | null,
+    "ho_ten": string | null,
+    "ngay_sinh": "dd/mm/yyyy" | null,
+    "gioi_tinh": "Nam" | "Nữ" | null,
+    "quoc_tich": string | null,
+    "que_quan": string | null,
+    "noi_thuong_tru": string | null,
+    "co_gia_tri_den": "dd/mm/yyyy" | null
+  }},
+  "sau": {{
+    "dac_diem_nhan_dang": string | null,
+    "ngay_cap": "dd/mm/yyyy" | null,
+    "mrz": [string]
+  }}
+}}
+
+{joined_data}
+"""
+
+
+def extract_with_llm(
+    lines: Optional[Any] = None,
+    front_lines: Optional[Any] = None,
+    back_lines: Optional[Any] = None,
+    schema_type: Optional[str] = None,
+    model: Optional[str] = None,
+    base_url: Optional[str] = None,
+    timeout: float = 60.0,
+    ocr_text: Optional[Any] = None,
+) -> dict[str, Any]:
+    """
+    Gọi Ollama và trả về kết quả theo `schema_type`:
+    - CCCD (`cccd`, `cccd_front`, `cccd_back`): `{"truoc": ..., "sau": ...}`.
+    - GPKD (`gpkd`): `{"gpkd": ...}`.
+    """
+    normalized_schema = normalize_schema_type(schema_type)
+
+    clean_lines = _normalize_lines(lines)
+    clean_lines.extend(_normalize_lines(ocr_text))
+    clean_lines_opt = clean_lines or None
+
+    clean_front_opt = _normalize_lines(front_lines) or None
+    clean_back_opt = _normalize_lines(back_lines) or None
+
+    if normalized_schema == "gpkd":
+        if not clean_lines_opt and not clean_front_opt and not clean_back_opt:
+            return {"gpkd": None}
+    else:
+        if not clean_lines_opt and not clean_front_opt and not clean_back_opt:
+            return {"truoc": None, "sau": None}
+
+    target_url = (base_url or DEFAULT_OLLAMA_BASE_URL).rstrip("/")
+    target_model = model or DEFAULT_OLLAMA_MODEL
+    prompt = _build_prompt(clean_lines_opt, clean_front_opt, clean_back_opt, normalized_schema)
+
+    payload = {
+        "model": target_model,
+        "prompt": prompt,
+        "format": "json",
+        "stream": False,
+        "options": {"temperature": 0},
+    }
     req = urllib.request.Request(
-        chat_url,
+        url=f"{target_url}/api/generate",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
 
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp_body = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Ollama HTTP {exc.code}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Không kết nối được Ollama tại {base_url}: {exc.reason}") from exc
+    raw_response = body.get("response", "{}")
+    parsed = _extract_json_block(raw_response)
 
-    raw_content = resp_body.get("message", {}).get("content", "")
-    parsed_obj = schema_cls.model_validate_json(raw_content)
-
-    return {
-        "mode": "llm",
-        "schema_type": eff_schema_type,
-        "model": eff_model,
-        "extract_ms": round((time.perf_counter() - t_start) * 1000, 2),
-        "data": parsed_obj.model_dump(),
-    }
+    if normalized_schema == "gpkd":
+        return {"gpkd": _normalize_gpkd(parsed)}
+    return _normalize_two_parts(parsed, normalized_schema)

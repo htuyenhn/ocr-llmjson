@@ -37,3 +37,18 @@ ollama pull qwen3:8b
 uvicorn api:app --host 0.0.0.0 --port 8000 --reload
 Truy cập giao diện web tại: http://127.0.0.1:8000 và tài liệu Swagger tại http://127.0.0.1:8000/docs
 
+##Dùng .venv với uv
+deactivate 2>/dev/null || true
+rm -rf .venv
+uv python install 3.12
+uv venv --python 3.12 .venv
+source .venv/bin/activate
+python --version
+
+## Dùng CPU
+uv pip install paddlepaddle -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
+uv pip install -r requirements.txt
+
+## Dùng GPU
+uv pip install paddlepaddle-gpu -i https://www.paddlepaddle.org.cn/packages/stable/cu126/
+uv pip install -r requirements.txt
