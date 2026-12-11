@@ -1,0 +1,60 @@
+# Môi trường & dữ liệu nhạy cảm
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*secret*
+*token*
+*credential*
+*credentials*
+*password*
+*passwd*
+*private*
+
+# Dữ liệu đầu vào / tài liệu OCR thực tế (CCCD, GPKD, ảnh/PDF nhạy cảm)
+uploads/
+tmp/
+temp/
+samples/
+data/
+*.pdf
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.bmp
+*.tif
+*.tiff
+
+# Virtual environment & package managers
+.venv/
+venv/
+ENV/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.uv/
+
+# Cache PaddleOCR / VietOCR / HuggingFace / PyTorch / Ollama
+.paddleocr/
+.paddlex/
+.cache/
+checkpoints/
+weights/
+models/
+
+# Logs & OS / IDE files
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
